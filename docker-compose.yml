@@ -1,0 +1,25 @@
+# Usage:  JWT_SECRET=$(openssl rand -hex 32) docker compose up -d --build
+# Then open http://localhost:5000 and create the admin account.
+services:
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    volumes:
+      - mongo-data:/data/db
+
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      - mongo
+    ports:
+      - "5000:5000"
+    environment:
+      MONGO_URI: mongodb://mongo:27017/incidenthub
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
+      APP_URL: ${APP_URL:-http://localhost:5000}
+      CLIENT_ORIGIN: ${APP_URL:-http://localhost:5000}
+      ALLOW_SIGNUP: ${ALLOW_SIGNUP:-false}
+
+volumes:
+  mongo-data:
