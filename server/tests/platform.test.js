@@ -73,6 +73,22 @@ describe('services', () => {
     await post({ name: 'svc-b', webhook: { url: 'ftp://x', kind: 'slack' } }).expect(400);
     await post({ name: 'svc-c', onCall: ['64b7f0c2a1b2c3d4e5f60718'] }).expect(400);
   });
+
+  // Regression for a Code0 security finding: webhook URLs make the server send requests (SSRF).
+  test('only admins can set or change a webhook URL', async () => {
+    const admin = await registerAdmin();
+    const bob = await addMember(admin.token, 'Bob', 'bob@test.dev');
+    const hook = { url: 'https://hooks.example.com/a', kind: 'slack' };
+    const { service } = await createService(admin.token, { webhook: hook });
+
+    await request(app).post('/api/services').set(auth(bob.token))
+      .send({ name: 'svc-x', webhook: { url: 'http://169.254.169.254/latest', kind: 'generic' } }).expect(403);
+    await request(app).patch(`/api/services/${service._id}`).set(auth(bob.token))
+      .send({ webhook: { url: 'http://mongo:27017', kind: 'generic' } }).expect(403);
+    // Saving the settings form with the webhook unchanged is still allowed for members.
+    await request(app).patch(`/api/services/${service._id}`).set(auth(bob.token))
+      .send({ description: 'Payments', webhook: hook }).expect(200);
+  });
 });
 
 describe('on-call rotation', () => {
@@ -100,9 +116,10 @@ describe('on-call rotation', () => {
 describe('escalation job', () => {
   test('escalates unacknowledged incidents to the next responder, then stops after the max level', async () => {
     const admin = await registerAdmin();
-    const bob = await addMember(admin.token, 'Bob', 'bob@test.dev');
+    const team = [admin];
+    for (const n of ['Bob', 'Cara', 'Dev']) team.push(await addMember(admin.token, n, `${n.toLowerCase()}@test.dev`));
     const { apiKey } = await createService(admin.token, {
-      onCall: [admin.user._id, bob.user._id], rotationStart: new Date().toISOString(), ackTimeoutMinutes: 5,
+      onCall: team.map((t) => t.user._id), rotationStart: new Date().toISOString(), ackTimeoutMinutes: 5,
     });
     await ingest(apiKey, { title: 'Queue backlog growing', severity: 'high' });
 
@@ -112,20 +129,37 @@ describe('escalation job', () => {
     // Not due yet
     expect(await runEscalations(new Date())).toBe(0);
 
-    // 6 minutes later: escalates to Bob
+    // Each 6 minutes: escalates to the next person (Bob, Cara, Dev), then stops at the cap of 3.
+    let t = Date.now();
+    for (const [level, who] of [[1, 'Bob'], [2, 'Cara'], [3, 'Dev']]) {
+      t += 6 * 60000;
+      expect(await runEscalations(new Date(t))).toBe(1);
+      incident = await Incident.findOne().populate('assignee');
+      expect(incident.escalationLevel).toBe(level);
+      expect(incident.assignee.name).toBe(who);
+    }
+    expect(await runEscalations(new Date(t + 60 * 60000))).toBe(0);
+    expect((await Incident.findOne()).nextEscalationAt).toBeUndefined();
+  });
+
+  // Regression for a Code0 finding: small rotations used to wrap back to the person already paged.
+  test('never escalates back to someone already paged in a small rotation', async () => {
+    const admin = await registerAdmin();
+    const bob = await addMember(admin.token, 'Bob', 'bob@test.dev');
+    const { apiKey } = await createService(admin.token, {
+      onCall: [admin.user._id, bob.user._id], rotationStart: new Date().toISOString(), ackTimeoutMinutes: 5,
+    });
+    await ingest(apiKey, { title: 'Disk almost full', severity: 'high' });
+
     const t1 = new Date(Date.now() + 6 * 60000);
     expect(await runEscalations(t1)).toBe(1);
-    incident = await Incident.findOne();
-    expect(incident.escalationLevel).toBe(1);
+    let incident = await Incident.findOne();
     expect(String(incident.assignee)).toBe(bob.user._id);
+    expect(incident.nextEscalationAt).toBeUndefined(); // only one other person, so it stops here
 
-    // Keep going until the cap (3 levels), then no more escalations.
-    await runEscalations(new Date(t1.getTime() + 6 * 60000));
-    await runEscalations(new Date(t1.getTime() + 12 * 60000));
     expect(await runEscalations(new Date(t1.getTime() + 60 * 60000))).toBe(0);
     incident = await Incident.findOne();
-    expect(incident.escalationLevel).toBe(3);
-    expect(incident.nextEscalationAt).toBeUndefined();
+    expect(String(incident.assignee)).toBe(bob.user._id);
   });
 
   test('acknowledged incidents are never escalated', async () => {
