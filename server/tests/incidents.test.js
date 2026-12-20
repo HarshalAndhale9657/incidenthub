@@ -4,6 +4,7 @@ const {
   app, request, startDb, clearDb, stopDb, auth, registerAdmin, addMember, createService, ingest,
 } = require('./helpers');
 const Incident = require('../src/models/Incident');
+const Event = require('../src/models/Event');
 
 let admin;
 let apiKey;
@@ -47,13 +48,31 @@ test('invalid transitions return 409', async () => {
   await post(`/api/incidents/${incidentId}/resolve`, admin.token).expect(409);
 });
 
+// Stronger version suggested by Code0: also checks the database and timeline, not just status codes.
 test('only one of two simultaneous acknowledgements wins', async () => {
   const bob = await addMember(admin.token, 'Bob', 'bob@test.dev');
-  const results = await Promise.all([
-    post(`/api/incidents/${incidentId}/acknowledge`, admin.token),
-    post(`/api/incidents/${incidentId}/acknowledge`, bob.token),
-  ]);
+  const responders = [admin, bob];
+  const results = await Promise.all(
+    responders.map((r) => post(`/api/incidents/${incidentId}/acknowledge`, r.token)),
+  );
+
   expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+  const winnerIdx = results.findIndex((r) => r.status === 200);
+  const winner = responders[winnerIdx];
+
+  // The winner is the acknowledger and, since the incident was unassigned, its owner.
+  expect(results[winnerIdx].body.incident).toMatchObject({
+    status: 'acknowledged',
+    acknowledgedBy: { name: winner.user.name },
+    assignee: { name: winner.user.name },
+  });
+  // The loser gets the state-machine error, not a generic failure.
+  expect(results[1 - winnerIdx].body.error).toBe('Cannot acknowledge an incident that is acknowledged');
+
+  // The database agrees, and the timeline has exactly one acknowledgement.
+  const stored = await Incident.findById(incidentId);
+  expect(String(stored.acknowledgedBy)).toBe(String(winner.user._id));
+  expect(await Event.countDocuments({ incident: incidentId, type: 'acknowledged' })).toBe(1);
 });
 
 test('reopen restores deduplication for the incident', async () => {
