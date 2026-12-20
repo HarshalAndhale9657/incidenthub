@@ -230,7 +230,7 @@ Errors always have the shape `{ "error": "message", "details": [{ "path", "messa
 ```bash
 npm test
 ```
-Uses `MONGO_URI_TEST` if set, otherwise a MongoDB on `localhost:27017`, otherwise an in-memory MongoDB. Every test file uses its own throwaway database. **38 tests** cover:
+Uses `MONGO_URI_TEST` if set, otherwise a MongoDB on `localhost:27017`, otherwise an in-memory MongoDB. Every test file uses its own throwaway database. **41 tests** cover:
 
 - **Ingestion:** API key auth, payload validation, deduplication rules, case-insensitive fingerprints, `dedupKey`, **15 concurrent duplicate alerts → 1 incident**, severity raise-only, auto-resolve, re-trigger after resolve, batches with per-item error paths, Alertmanager firing/resolved
 - **Incident workflow:** ack → resolve, invalid transitions (409), **simultaneous acknowledgements (only one wins)**, reopen and its conflict case, assign/severity/notes, post-mortem rules, list filters + search + pagination, bad/unknown ids
@@ -252,22 +252,45 @@ CI (`.github/workflows/ci.yml`) runs the test suite against a MongoDB service co
 - The JWT is stored in `localStorage` for simplicity; an httpOnly cookie would be more robust against XSS.
 - Deduplication is exact-match on fingerprint; it does not do fuzzy/ML grouping of *related* alerts (e.g. DB + API alerts from the same root cause).
 - The Docker setup is provided but was not verified locally (Docker daemon unavailable on the development machine); the plain Node setup is fully tested.
+- Found in Code0 reviews, accepted for now (see below):
+  - Sessions can't be revoked before the JWT expires (no logout-everywhere or password reset).
+  - The first person to register on a fresh install becomes admin, so register right after deploying.
+  - Escalation targets are computed from the rotation at escalation time, so a shift hand-off mid-incident moves the chain with it. This is intentional: page whoever is on call *now*.
+  - Shift lengths are fixed 24h multiples, so hand-offs drift by an hour across daylight-saving changes.
+  - The incident number is assigned in a second write right after creation, so a duplicate landing in that instant can briefly see no number.
+  - The escalation job sends webhooks one incident at a time.
 
 ---
 
 ## AI development experience - Code0
 
-<!-- TODO (Harshal): fill this section with your REAL Code0 usage before submitting. Delete this comment. -->
+I used the **Code0 (CodeZero) VS Code extension** (v2.3.5, chat with the Code-Zero agent, Claude provider) mainly as a **reviewer** of the working app. I gave it focused prompts about the riskiest parts of the code: concurrency, background jobs, security and client polling. Code0 read the relevant files itself (screenshots show the files it opened) and answered with line references.
 
-I used the **Code0 (CodeZero) VS Code extension** during development. For each task below: what I asked Code0, how it helped, what I verified myself, and the outcome.
+I didn't accept anything on trust. For each answer I:
+- checked the claim against the code,
+- fixed the issues that held up, adding a regression test for each,
+- confirmed each new test **fails when the fix is reverted** (temporary mutation run),
+- recorded the issues I chose not to fix under *Known limitations*.
 
-| # | Task | How Code0 helped | What I verified independently | Outcome |
+| # | Task (prompt) | How Code0 helped | What I verified independently | Outcome |
 |---|---|---|---|---|
-| 1 | _e.g. Understanding the codebase / planning (Plans & Tasks mode)_ | | | |
-| 2 | _e.g. Reviewing the deduplication logic for race conditions_ | | | |
-| 3 | _e.g. Bug Hunter on a failing test / bug_ | | | |
-| 4 | _e.g. Test Writer for an edge case_ | | | |
-| 5 | _e.g. Security Reviewer on API-key handling_ | | | |
+| 1 | **Understanding the dedup design**: *"Explain how ingest.js deduplicates alerts; why an atomic upsert plus a unique partial index instead of find-then-create; what happens with 15 identical alerts at once?"* | Walked through fingerprint → `openKey` → partial unique index → `findOneAndUpdate` upsert → E11000 retry, and explained why each piece alone is not enough. It also flagged 2 edge cases: **concurrent severity raises can keep the lower severity**, and the incident number is set in a second write. | Read `ingest.js` against its explanation, which matched. Reproduced the severity race reasoning: the update filtered on "severity equals what I read", so a `high` write landing first made the `critical` raise miss. | **Fixed** the severity race: the filter is now "current severity is lower than the new one". Added the test *concurrent severity raises always end at the highest severity*. The incident-number gap is documented as a limitation. |
+| 2 | **Bug hunt on escalation**: *"Review escalation.js and oncall.js for bugs: empty rotations, removed users, restarts mid-escalation, clock issues."* | 14 findings with line refs. The most important were these three. **(a)** With 1–3 people, escalation wraps back to someone already paged, and the timeline still says "reassigned". **(b)** One throwing incident aborts the whole run. **(c)** A just-reopened incident can be escalated immediately, because the update didn't re-check the deadline. | Confirmed (a) from the existing test, which literally expected `['b','c','a','b']`. Confirmed (b) and (c) by reading the loop and the update filter. Rejected (d), "use the rotation at trigger time", because paging whoever is on call *now* is the intended behaviour. | **Fixed** (a): the max level is capped at the number of *other* responders, and the timeline says "reassigned" only when the assignee actually changes. **Fixed** (b): per-incident try/catch. **Fixed** (c): `nextEscalationAt <= now` added to the conditional update. Added the test *never escalates back to someone already paged in a small rotation* and rewrote the escalation test for a 4-person chain. DST drift, future `rotationStart` and serial webhooks are documented. |
+| 3 | **Security review**: *"Review auth.js, apiKey.js and rateLimits.js: JWT, key storage, timing attacks, rate limiting, enumeration. Rank by severity."* | A ranked list of 11 findings. **High:** `trust proxy` was hard-coded, so anyone could fake `X-Forwarded-For` and bypass login rate limits; a placeholder JWT secret was accepted. **Medium:** **SSRF**, because any member could point a service webhook at internal addresses (e.g. `169.254.169.254`) and use *Test notification* to probe them. Plus several lows. | Confirmed each finding in `app.js`, `config/env.js` and `routes/services.js`. Checked that the webhook form always re-sends the URL, so the fix had to compare against the stored value. | **Fixed**: `TRUST_PROXY` env (default 0). Production refuses a missing, short (<32 chars) or placeholder `JWT_SECRET`, checked manually. Only admins can set or change a webhook URL; members can still save other settings. New test: *only admins can set or change a webhook URL*. Session revocation and first-admin takeover are documented as limitations. |
+| 4 | **Test writing**: *"Write a node:test + supertest test: two concurrent acknowledges, exactly one 200 and one 409."* | Pointed out that a status-only version already existed, which was correct. It noted that test would still pass if the losing request had written to the DB or logged an event, and wrote a stronger version: winner identity, exact 409 message, DB state, and exactly **one** `acknowledged` timeline event. | Ran it (passes). Then temporarily removed the `status: 'triggered'` condition from `acknowledge()`, and the test **failed**, so it really guards the race. Restored the code. | **Adopted**: it replaced the old test in `incidents.test.js`. |
+| 5 | **Refactoring client polling**: *"Suggest refactors to useApi.js to make polling robust (stale responses, unmount, errors) without libraries."* | Found 6 issues, most importantly: **(1)** `setData()` (used after Acknowledge) didn't invalidate an in-flight poll, so an older poll could put "triggered" back on screen; **(2)** `setInterval` starts overlapping requests, so on a slow server every response is superseded and the data never updates. It proposed a full rewrite with AbortController and backoff. | Traced (1) through `IncidentDetail.jsx` and confirmed it. Judged the full rewrite too large for this stage: it needed `api.js` changes and every caller updated. | **Applied a smaller fix**: `setData` bumps the request id; polls are skipped while one is in flight; data refreshes when the tab becomes visible again. Client build passes. Abort-on-unmount and error backoff are left as future work. |
+
+**Takeaways**
+- Code0 was most useful as a second pair of eyes on concurrency and security. It found real bugs that my own tests missed: the severity race, escalation wrap-around and webhook SSRF.
+- It cited exact lines, which made each claim quick to check.
+- Not everything it suggested was right for this project. The rotation-at-trigger-time idea conflicts with the intended behaviour, and the polling rewrite was larger than needed. I treated its output as review comments to evaluate, not code to paste.
+
+Screenshots of each conversation are in [`docs/code0/`](docs/code0):
+- dedup explanation: [a](docs/code0/1-dedup-explanation-a.png), [b](docs/code0/1-dedup-explanation-b.png)
+- escalation review: [a](docs/code0/2-escalation-review-a.png), [b](docs/code0/2-escalation-review-b.png), [c](docs/code0/2-escalation-review-c.png)
+- security review: [a](docs/code0/3-security-review-a.png), [b](docs/code0/3-security-review-b.png)
+- [ack race test](docs/code0/4-ack-race-test.png)
+- useApi review: [a](docs/code0/5-useapi-review-a.png), [b](docs/code0/5-useapi-review-b.png)
 
 ---
 
