@@ -43,6 +43,17 @@ async function assertUsersExist(ids) {
   if (count !== ids.length) throw new AppError(400, 'On-call rotation contains an unknown user');
 }
 
+/**
+ * Webhook URLs make the server send outbound requests, so only admins may set or change them
+ * (a member could otherwise point one at internal addresses - SSRF, found in a Code0 review).
+ */
+function assertCanSetWebhook(req, current) {
+  const url = req.body.webhook && req.body.webhook.url;
+  if (url === undefined || req.user.role === 'admin') return;
+  const currentUrl = (current && current.webhook && current.webhook.url) || '';
+  if (url !== currentUrl) throw new AppError(403, 'Only admins can change the webhook URL');
+}
+
 /** Adds computed on-call info and open incident counts for the UI. */
 async function present(services) {
   const ids = services.map((s) => s._id);
@@ -72,6 +83,7 @@ router.get('/', async (_req, res) => {
 });
 
 router.post('/', validate(createSchema), async (req, res) => {
+  assertCanSetWebhook(req);
   await assertUsersExist(req.body.onCall);
   const { key, hash, prefix } = generateApiKey();
   const created = await Service.create({ ...req.body, apiKeyHash: hash, apiKeyPrefix: prefix, createdBy: req.user._id });
@@ -89,6 +101,7 @@ router.patch('/:id', validate(idParam, 'params'), validate(updateSchema), async 
   await assertUsersExist(req.body.onCall);
   const service = await Service.findById(req.params.id);
   if (!service) throw new AppError(404, 'Service not found');
+  assertCanSetWebhook(req, service);
   Object.assign(service, req.body);
   await service.save();
   const [presented] = await present([await loadService(service._id)]);

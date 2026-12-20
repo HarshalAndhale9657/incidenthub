@@ -10,7 +10,9 @@ const { notFound, errorHandler } = require('./middleware/errors');
 
 function createApp() {
   const app = express();
-  app.set('trust proxy', 1);
+  // Only trust X-Forwarded-For when actually behind a reverse proxy; otherwise clients could
+  // spoof their IP and bypass the per-IP rate limits (found in a Code0 security review).
+  app.set('trust proxy', env.TRUST_PROXY);
   app.disable('x-powered-by');
 
   app.use(helmet());
