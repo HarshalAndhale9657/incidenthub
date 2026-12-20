@@ -186,8 +186,11 @@ async function triggerAlert(service, alert, now) {
 
   // A duplicate with a higher severity raises the incident's severity (never lowers it).
   if (SEVERITY_RANK[alert.severity] > SEVERITY_RANK[incident.severity]) {
+    // Filter on "currently lower than the new severity" (not "equal to what we read"), so two
+    // concurrent raises (e.g. high + critical) can never end with the lower one winning.
+    const lower = Object.keys(SEVERITY_RANK).filter((s) => SEVERITY_RANK[s] < SEVERITY_RANK[alert.severity]);
     const raised = await Incident.findOneAndUpdate(
-      { _id: incident._id, severity: incident.severity },
+      { _id: incident._id, severity: { $in: lower } },
       { $set: { severity: alert.severity } },
       { new: true },
     );

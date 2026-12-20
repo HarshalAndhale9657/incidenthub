@@ -82,6 +82,14 @@ describe('deduplication', () => {
     expect(await Event.countDocuments({ type: 'severity_changed' })).toBe(1);
   });
 
+  // Regression for a Code0 finding: concurrent raises could leave the lower severity in place.
+  test('concurrent severity raises always end at the highest severity', async () => {
+    await ingest(apiKey, { ...cpuAlert, severity: 'low' });
+    await Promise.all(['medium', 'high', 'critical', 'high', 'medium']
+      .map((severity) => ingest(apiKey, { ...cpuAlert, severity })));
+    expect((await Incident.findOne()).severity).toBe('critical');
+  });
+
   test('after an incident is resolved, the same alert opens a new incident', async () => {
     await ingest(apiKey, cpuAlert);
     await ingest(apiKey, { ...cpuAlert, action: 'resolve' }).expect(202);
